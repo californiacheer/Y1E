@@ -1,78 +1,37 @@
-// Shazam Team Hub — service worker
-// Strategy: network-first for the app shell (index.html), so edits show up
-// the moment you reopen the app — no "still showing the old version" lag.
-// Falls back to the cached copy only if the network is unreachable (offline).
-// Static assets (icons, manifest) use stale-while-revalidate since they
-// rarely change and instant load matters more for those.
-
-const CACHE_NAME = 'shazam-hub-v2';
-const CORE_ASSETS = [
-  './',
-  './index.html',
-  './manifest.json',
-  './icons/icon-192.png',
-  './icons/icon-512.png'
-];
-
+// Fast open: pages wait at most 3 seconds for the network, then show the saved copy
+// (the newer version still downloads in the background for next time).
+// Images are saved once and reused. Only complete downloads are ever saved.
+const CACHE_NAME = 'shazam-app-v202612010123';
+const CORE_ASSETS = ["./", "./index.html", "./manifest.json"];
+const WAIT_MS = 3000;
 self.addEventListener('install', (event) => {
   self.skipWaiting();
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_ASSETS)).catch(() => {})
-  );
+  event.waitUntil(caches.open(CACHE_NAME).then((cache) => Promise.all(CORE_ASSETS.map((u) => cache.add(new Request(u, {cache:'reload'})).catch(() => {})))));
 });
-
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
-  );
-  self.clients.claim();
+  event.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
-
+function save(req, res) {
+  if (res && res.ok && res.status === 200) { const copy = res.clone(); return caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {}); }
+  return Promise.resolve();
+}
 self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET') return;
-
-  const isAppShell = event.request.mode === 'navigate' ||
-    event.request.url.endsWith('/index.html') ||
-    event.request.url.endsWith('/');
-
-  if (isAppShell) {
-    // Network-first: always try to get the latest app content first.
-    // Only fall back to cache if the network is unavailable (offline).
-    event.respondWith(
-      fetch(event.request)
-        .then((response) => {
-          if (response && response.ok) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-          }
-          return response;
-        })
-        .catch(() => caches.match(event.request).then((cached) => cached || caches.match('./index.html')))
-    );
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  const path = url.pathname;
+  if (/\/img\/|\/icons\//.test(path)) {
+    // images: saved copy first, network only the first time
+    event.respondWith(caches.match(req, { ignoreSearch: true }).then((hit) => hit || fetch(req).then((res) => { event.waitUntil(save(req, res)); return res; })));
     return;
   }
-
-  // Everything else (icons, manifest): stale-while-revalidate.
-  event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const networkFetch = fetch(event.request)
-        .then((response) => {
-          if (response && response.ok) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-          }
-          return response;
-        })
-        .catch(() => null);
-
-      if (cached) {
-        event.waitUntil(networkFetch);
-        return cached;
-      }
-
-      return networkFetch.then((response) => response || caches.match('./index.html'));
-    })
-  );
+  const isPage = req.mode === 'navigate' || /\.html$|\/$/.test(path);
+  if (!isPage) return; // PDFs, video, etc. go straight to the network
+  const net = fetch(req, { cache: 'no-cache' }).then((res) => { event.waitUntil(save(req, res)); return res; });
+  event.respondWith(caches.match(req, { ignoreSearch: true }).then((hit) => {
+    if (!hit) return net.catch(() => caches.match('./index.html'));
+    const slow = new Promise((resolve) => setTimeout(() => resolve(hit), WAIT_MS));
+    return Promise.race([net.catch(() => hit), slow]);
+  }));
 });
